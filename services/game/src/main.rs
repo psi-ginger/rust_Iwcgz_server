@@ -1652,16 +1652,25 @@ async fn handle_client(
                         // the attacker's own client already started the
                         // animation when the click landed (`OrderOperation` →
                         // `LetOrder`, `Client.cpp:3297`).
+                        // The echo is the modern 9-B body (`char + kind 1 +
+                        // target u32`): the legacy 24-byte struct fails the
+                        // modern client's exact-length gate and the dispatch
+                        // error ends its session (`dispatcher.rs:686`).
+                        let Some(attack_echo) = OrderData::attack_order(
+                            i32::from(me.char_unique.si16()),
+                            order.si_para2,
+                        )
+                        .encode_response() else {
+                            // Unreachable: attack_order sets ORDER_ATTACK,
+                            // which maps to kind 1.
+                            logln!("game: {peer}: attack241 skipped: ORDER_ATTACK did not map");
+                            continue;
+                        };
                         registry.broadcast_near_others(
                             &me,
                             session_key,
                             GameMsg::ResponseUserorder as u16,
-                            OrderData::attack_order(
-                                i32::from(me.char_unique.si16()),
-                                order.si_para2,
-                            )
-                            .encode()
-                            .to_vec(),
+                            attack_echo,
                         );
                         // Armed for "now": the next pass of the read loop lands
                         // the first swing, then re-arms on the interval.

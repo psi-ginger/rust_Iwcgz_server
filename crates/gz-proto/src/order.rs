@@ -2,11 +2,12 @@
 //! `GAMEMSG_RESPONSE_USERORDER` (241) (`MsgType.h`), plus the
 //! `GAMEMSG_RESPONSE_CHARUPDATE` (200) broadcast that follows a move.
 //!
-//! Both 240 and 241 carry the same `cltOrderData` (`CommonHeader.h:1519-1530`):
-//! a `cltOrderDataInfo ODI` (`:1495-1515`) followed by the subject's
-//! `SI32 CharUnique`. The client sends exactly that at `Client.cpp:3299`
-//! (`sizeof(cltOrderData)`), decodes it in `Client-SystemNPC.cpp:538`, and the
-//! server answers with it from `char-order.cpp:169` / `char.cpp:1419,1572`.
+//! In the legacy wire format both 240 and 241 carry the same `cltOrderData`
+//! (`CommonHeader.h:1519-1530`): a `cltOrderDataInfo ODI` (`:1495-1515`)
+//! followed by the subject's `SI32 CharUnique`. The legacy client sends
+//! exactly that at `Client.cpp:3299` (`sizeof(cltOrderData)`), decodes it in
+//! `Client-SystemNPC.cpp:538`, and the legacy server answers with it from
+//! `char-order.cpp:169` / `char.cpp:1419,1572`.
 //!
 //! # Packing
 //!
@@ -44,6 +45,24 @@
 //! (`cltOrder::MakeOrder:153-156` fills it from `CR[para2]->GetCharUnique()`;
 //! `LetOrder` maps it back with `GetIDFromCharUnique`, `CommonLogic-order.cpp:30`).
 //! For a move it is 0.
+//!
+//! # Two wire generations
+//!
+//! The port speaks the modern client's compact frames alongside the legacy
+//! struct: requests are dispatched by payload **length**, responses are
+//! modern-only.
+//!
+//! | direction | legacy | modern |
+//! |---|---|---|
+//! | 240 request | 24-B `cltOrderData` (table above) | `kind u8` + variant fields — 5 B Move/Attack, 1 B SitDown (`action.rs:113-125`) |
+//! | 241 response | 24-B `cltOrderData` re-sent | `char_unique u32 LE` + `kind u8` + fields — 9 B Move/Attack, 5 B SitDown (`dispatcher.rs:686-726`) |
+//!
+//! The kind tags are the client's `OrderKind` (`action.rs:63-70`): `0 Move`,
+//! `1 Attack`, `2 SitDown`. The legacy `ORDER_FORCESTOP` (3) and `ORDER_DIE`
+//! (7) have **no modern kind**, so their echoes are unsendable —
+//! [`OrderData::encode_response`] returns `None` and the caller must skip the
+//! send: the 24-byte body fails the client's exact-length gate, and the
+//! client's dispatcher ends the session on the parse error (`driver.rs:828`).
 
 use crate::wire::{Reader, WireError};
 
@@ -83,6 +102,37 @@ pub const SITDOWN_REQUEST_LEN: usize = 8;
 /// `sizeof(cltOrderData)`: 20-byte `cltOrderDataInfo` + 4-byte `CharUnique`.
 pub const ORDER_DATA_LEN: usize = 24;
 
+/// The modern 240 request's kind-first body: `kind u8` + `x u16 LE` +
+/// `y u16 LE` (Move) or `kind u8` + `target_char u32 LE` (Attack) — the
+/// client's `encode_order` (`action.rs:113-125`).
+pub const MODERN_ORDER_LEN: usize = 5;
+
+/// The modern 240 request's SitDown body: the kind tag alone
+/// (`action.rs:122`).
+pub const MODERN_SITDOWN_LEN: usize = 1;
+
+/// The modern 241 response's prefix: `char_unique u32 LE` + `kind u8`
+/// (`dispatcher.rs:216`, `ORDER_PREFIX_LEN`).
+pub const RESPONSE_PREFIX_LEN: usize = 5;
+
+/// The modern 241 response's Move/Attack length (`dispatcher.rs:220`,
+/// `ORDER_MOVE_ATTACK_LEN`): the prefix plus `x u16 + y u16` / `target u32`.
+pub const RESPONSE_MOVE_ATTACK_LEN: usize = 9;
+
+/// The modern 241 response's SitDown length (`dispatcher.rs:224`,
+/// `ORDER_SITDOWN_LEN`): the prefix is the whole body.
+pub const RESPONSE_SITDOWN_LEN: usize = 5;
+
+/// The modern kind tags — the client's `OrderKind` (`action.rs:63-70`).
+/// `3..=255` is reserved.
+pub const KIND_MOVE: u8 = 0;
+
+/// See [`KIND_MOVE`].
+pub const KIND_ATTACK: u8 = 1;
+
+/// See [`KIND_MOVE`].
+pub const KIND_SITDOWN: u8 = 2;
+
 /// `sizeof(cltBasicCharUpdateInfo)` (`CommonLogic.h:383-410`): 23 meaningful
 /// bytes plus one trailing pad byte the constructor never writes.
 pub const BASIC_CHAR_UPDATE_LEN: usize = 24;
@@ -109,12 +159,43 @@ pub struct OrderData {
 }
 
 impl OrderData {
-    /// Decodes a `cltOrderData` body.
+    /// Decodes a 240 request body, dispatching on length — the modern
+    /// compact form first, the legacy struct as the fallback:
+    ///
+    /// | length | shape |
+    /// |---|---|
+    /// | [`MODERN_ORDER_LEN`] (5) | `kind u8` + fields: `0` Move packs `x`,`y` into `siPara1 = x \| (y << 16)`; `1` Attack takes the low 16 bits of `target_char` into `siPara2` (a target above `i16::MAX` decodes as `-1`, which the attack arm's `u16::try_from` skips — never fatal); `2` at this length is the wrong shape and is refused |
+    /// | [`MODERN_SITDOWN_LEN`] (1) | `kind u8` alone: `2` SitDown |
+    /// | anything else | the legacy [`ORDER_DATA_LEN`]-byte struct — 24 B succeeds, every other length reports [`WireError::Truncated`] exactly as before |
+    ///
+    /// A **reserved kind** (`3..=255`) decodes as that order id with zeroed
+    /// fields: there is no shape to validate, and the handlers log and drop
+    /// it — matching the measured legacy behaviour (a 24-zero-byte frame with
+    /// `siOrder` 0 is accepted, not closed on).
+    ///
+    /// The modern 240 carries no `CharUnique` (the client writes kind +
+    /// fields only, `action.rs:113-125`), so a decoded modern body has
+    /// `char_unique = 0`; the server reads its own from the session
+    /// (`live.char_unique`), never from the frame.
+    ///
+    /// # Errors
+    ///
+    /// [`WireError::Truncated`] for a known kind with the wrong shape (a
+    /// 1-byte Move/Attack, a 5-byte SitDown) and for any other body short of
+    /// [`ORDER_DATA_LEN`].
+    pub fn decode(bytes: &[u8]) -> Result<Self, WireError> {
+        match bytes.len() {
+            MODERN_ORDER_LEN | MODERN_SITDOWN_LEN => Self::decode_modern(bytes),
+            _ => Self::decode_legacy(bytes),
+        }
+    }
+
+    /// The legacy half of [`Self::decode`]: the 24-byte `cltOrderData`.
     ///
     /// # Errors
     ///
     /// [`WireError::Truncated`] if fewer than [`ORDER_DATA_LEN`] bytes are left.
-    pub fn decode(bytes: &[u8]) -> Result<Self, WireError> {
+    fn decode_legacy(bytes: &[u8]) -> Result<Self, WireError> {
         let mut r = Reader::new(bytes);
         let si_order = r.i8()?;
         let si_host_mode = r.i8()?;
@@ -138,6 +219,72 @@ impl OrderData {
         })
     }
 
+    /// The modern half of [`Self::decode`]: only called for a body of
+    /// [`MODERN_ORDER_LEN`] or [`MODERN_SITDOWN_LEN`] bytes (the length
+    /// dispatch in [`Self::decode`]).
+    ///
+    /// # Errors
+    ///
+    /// [`WireError::Truncated`] when a known kind arrives with the wrong
+    /// shape — the client's encoder is field-wise exact (`action.rs:113-125`),
+    /// so such a frame is malformed, not a dialect.
+    fn decode_modern(bytes: &[u8]) -> Result<Self, WireError> {
+        match (bytes[0], bytes.len()) {
+            (KIND_MOVE, MODERN_ORDER_LEN) => {
+                let x = u16::from_le_bytes([bytes[1], bytes[2]]);
+                let y = u16::from_le_bytes([bytes[3], bytes[4]]);
+                Ok(Self {
+                    si_para1: i32::from(x) | (i32::from(y) << 16),
+                    ..Self::modern_zeroed(ORDER_MOVE)
+                })
+            }
+            (KIND_ATTACK, MODERN_ORDER_LEN) => {
+                let target = u32::from_le_bytes([bytes[1], bytes[2], bytes[3], bytes[4]]);
+                Ok(Self {
+                    // `siPara2` is `SI16` in the legacy struct too
+                    // (`CommonHeader.h:1507`): a target above `i16::MAX` has
+                    // no representation, and `-1` is refused by the attack
+                    // arm's `u16::try_from` (`main.rs:1641`) — skipped,
+                    // never fatal.
+                    si_para2: i16::try_from(target).unwrap_or(-1),
+                    ..Self::modern_zeroed(ORDER_ATTACK)
+                })
+            }
+            (KIND_SITDOWN, MODERN_SITDOWN_LEN) => Ok(Self::modern_zeroed(ORDER_SITDOWN)),
+            // A known kind with the wrong shape — refused like every other
+            // undecodable body.
+            (KIND_MOVE | KIND_ATTACK, _) => Err(WireError::Truncated {
+                needed: MODERN_ORDER_LEN,
+                have: bytes.len(),
+            }),
+            (KIND_SITDOWN, _) => Err(WireError::Truncated {
+                needed: MODERN_SITDOWN_LEN,
+                have: bytes.len(),
+            }),
+            // Reserved kind: nothing to validate — decode it as that order id
+            // and let the handlers log and drop it (the legacy never
+            // validated `siOrder` either).
+            (other, _) => Ok(Self::modern_zeroed(other as i8)),
+        }
+    }
+
+    /// A modern body's zeroed legacy-space fields: no `siHostMode`, no
+    /// `CharUnique` and no pushed time ride the compact wire, so the fields
+    /// the handlers never read stay at their neutral values (`BY_PLAYER` = 0
+    /// on the wire in both formats).
+    fn modern_zeroed(si_order: i8) -> Self {
+        Self {
+            si_order,
+            si_host_mode: BY_PLAYER,
+            si_para1: 0,
+            si_para2: 0,
+            si_para3: 0,
+            si_para4: 0,
+            dw_pushed_time: 0,
+            char_unique: 0,
+        }
+    }
+
     /// Encodes a `cltOrderData` body.
     #[must_use]
     pub fn encode(&self) -> [u8; ORDER_DATA_LEN] {
@@ -151,6 +298,44 @@ impl OrderData {
         out[16..20].copy_from_slice(&self.dw_pushed_time.to_le_bytes());
         out[20..24].copy_from_slice(&self.char_unique.to_le_bytes());
         out
+    }
+
+    /// Encodes this order as the modern 241 body the modern client's
+    /// `parse_response_order` accepts (`dispatcher.rs:686-726`):
+    /// `char_unique u32 LE` + `kind u8` + the variant's fields —
+    /// [`RESPONSE_MOVE_ATTACK_LEN`] (9) for Move/Attack,
+    /// [`RESPONSE_SITDOWN_LEN`] (5) for SitDown. Byte-exact against the
+    /// client's frozen goldens H/I (`dispatcher/tests.rs:1010,1028`).
+    ///
+    /// `None` for an order with no modern kind — `ORDER_FORCESTOP` (3) and
+    /// `ORDER_DIE` (7) are outside the client's `0/1/2` table
+    /// (`action.rs:63-70`), so their echo is unsendable: the 24-byte legacy
+    /// body fails the client's exact-length gate and the dispatch error ends
+    /// its session (`driver.rs:828`). Callers must skip the send, never fall
+    /// back to [`Self::encode`].
+    #[must_use]
+    pub fn encode_response(&self) -> Option<Vec<u8>> {
+        let mut out = Vec::with_capacity(RESPONSE_MOVE_ATTACK_LEN);
+        out.extend_from_slice(&self.char_unique.to_le_bytes());
+        match self.si_order {
+            ORDER_MOVE => {
+                out.push(KIND_MOVE);
+                let (x, y) = Self::move_target(self.si_para1);
+                out.extend_from_slice(&(x as u16).to_le_bytes());
+                out.extend_from_slice(&(y as u16).to_le_bytes());
+            }
+            ORDER_ATTACK => {
+                out.push(KIND_ATTACK);
+                // The target rides `siPara2` (`SI16` in both formats); the
+                // modern wire widens it to `u32` (`action.rs:91`).
+                // Server-built attacks carry a u16-range target, so taking
+                // the low 16 bits is exact.
+                out.extend_from_slice(&u32::from(self.si_para2 as u16).to_le_bytes());
+            }
+            ORDER_SITDOWN => out.push(KIND_SITDOWN),
+            _ => return None,
+        }
+        Some(out)
     }
 
     /// The `(x, y)` packed into `siPara1` — `LOWORD`/`HIWORD`
@@ -470,6 +655,111 @@ mod tests {
             OrderData::decode(short),
             Err(WireError::Truncated { needed: 4, have: 3 })
         );
+    }
+
+    /// The modern request wire, pinned to the client's encoder
+    /// (`action.rs:113-125`) and the live A/B probe: this exact body killed
+    /// the session before the dual decode (`0A 00 00 F0 00 | 00 64 00 64 00`,
+    /// Move 100,100).
+    #[test]
+    fn decode_accepts_the_modern_move_body() {
+        let order =
+            OrderData::decode(&[0x00, 0x64, 0x00, 0x64, 0x00]).expect("modern move decodes");
+        assert_eq!(order.si_order, ORDER_MOVE);
+        assert_eq!(OrderData::move_target(order.si_para1), (100, 100));
+        assert_eq!(order.si_host_mode, BY_PLAYER);
+        assert_eq!(order.char_unique, 0, "the modern 240 carries no CharUnique");
+    }
+
+    #[test]
+    fn decode_accepts_the_modern_attack_and_sit_bodies() {
+        let attack =
+            OrderData::decode(&[KIND_ATTACK, 0xE8, 0x03, 0x00, 0x00]).expect("attack decodes");
+        assert_eq!(attack.si_order, ORDER_ATTACK);
+        assert_eq!(attack.si_para2, 1000, "target 1000 rides siPara2");
+        assert_eq!(attack.char_unique, 0);
+
+        let sit = OrderData::decode(&[KIND_SITDOWN]).expect("sit decodes");
+        assert_eq!(sit.si_order, ORDER_SITDOWN);
+        assert_eq!((sit.si_para1, sit.char_unique), (0, 0));
+    }
+
+    /// A target above `i16::MAX` decodes as `-1`, which the attack arm's
+    /// `u16::try_from` skips — the session lives either way.
+    #[test]
+    fn decode_maps_an_out_of_range_attack_target_to_a_skipped_value() {
+        let order = OrderData::decode(&[KIND_ATTACK, 0xFF, 0xFF, 0x00, 0x00]).expect("decodes");
+        assert_eq!(order.si_para2, -1, "65535 does not fit siPara2");
+    }
+
+    /// A reserved kind has no shape to validate: it decodes as that order id
+    /// and is dropped by the handlers, never fatal — the measured legacy
+    /// accepts a 24-zero-byte frame with `siOrder` 0 rather than closing on
+    /// a bad order id.
+    #[test]
+    fn decode_treats_a_reserved_kind_as_an_ignored_order_not_a_disconnect() {
+        let one = OrderData::decode(&[7]).expect("reserved kind at 1 B");
+        assert_eq!(one.si_order, 7);
+        let five = OrderData::decode(&[200, 0, 0, 0, 0]).expect("reserved kind at 5 B");
+        assert_eq!(five.si_order, 200u8 as i8);
+    }
+
+    /// A known kind with the wrong shape is malformed, not a dialect — the
+    /// client's own encoder never emits one (`action.rs:113-125`).
+    #[test]
+    fn decode_refuses_a_known_kind_with_the_wrong_shape() {
+        assert_eq!(
+            OrderData::decode(&[KIND_MOVE]),
+            Err(WireError::Truncated {
+                needed: MODERN_ORDER_LEN,
+                have: 1
+            })
+        );
+        assert_eq!(
+            OrderData::decode(&[KIND_SITDOWN, 0, 0, 0, 0]),
+            Err(WireError::Truncated {
+                needed: MODERN_SITDOWN_LEN,
+                have: 5
+            })
+        );
+    }
+
+    /// The modern 241 goldens, byte-exact against the client's frozen
+    /// goldens H/I (`dispatcher/tests.rs:1010,1028`) — the exact-length gate
+    /// `parse_response_order` enforces on every echo.
+    #[test]
+    fn encode_response_matches_the_client_goldens() {
+        // Golden H — Move, char 12345, x=100, y=200.
+        assert_eq!(
+            OrderData::move_order(12345, 100, 200)
+                .encode_response()
+                .expect("move maps to kind 0"),
+            vec![0x39, 0x30, 0x00, 0x00, 0x00, 0x64, 0x00, 0xC8, 0x00]
+        );
+        // Golden I — SitDown, char 12345: the kind tag is the whole payload.
+        assert_eq!(
+            OrderData::sit_order(12345, 4)
+                .encode_response()
+                .expect("sit maps to kind 2"),
+            vec![0x39, 0x30, 0x00, 0x00, 0x02]
+        );
+        // Attack — char 1471, target 1000: kind 1 + `target u32` LE.
+        assert_eq!(
+            OrderData::attack_order(1471, 1000)
+                .encode_response()
+                .expect("attack maps to kind 1"),
+            vec![0xBF, 0x05, 0x00, 0x00, 0x01, 0xE8, 0x03, 0x00, 0x00]
+        );
+    }
+
+    /// `ORDER_FORCESTOP` (stand) and `ORDER_DIE` are outside the client's
+    /// `0/1/2` kind table — their echo is unsendable, so the senders skip
+    /// it instead of falling back to the 24-byte body the client's gate
+    /// would refuse (ending its session).
+    #[test]
+    fn encode_response_is_none_for_orders_with_no_modern_kind() {
+        assert_eq!(OrderData::force_stop_order(1471).encode_response(), None);
+        assert_eq!(OrderData::die_order(1471).encode_response(), None);
     }
 
     #[test]

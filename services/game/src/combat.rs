@@ -35,7 +35,6 @@ use gz_proto::combat::{GetExpResponse, HIT_TARGET_MONSTER, HitResponse, LevelUpR
 use gz_proto::game::encode_person_ip;
 use gz_proto::item::{Item, encode_person_item_gained};
 use gz_proto::opcodes_game::GameMsg;
-use gz_proto::order::OrderData;
 
 use crate::monsters;
 use crate::movement::{Movement, next_move_deadline};
@@ -893,22 +892,22 @@ pub(crate) async fn player_swing(
     };
 
     if hit.died {
-        // Death: no dedicated opcode. `Life = 0` in the 268 is the first half and
-        // `ORDER_DIE` in a 241 is the animation, which is what this frame is. The
+        // Death: no dedicated opcode. `Life = 0` in the 268 is the first half;
+        // the legacy's second half is the `ORDER_DIE` 241 animation — which
+        // cannot go on the modern wire: the client's 241 kind table is 0/1/2
+        // only (`dispatcher.rs:704-708`), so that echo is unsendable — the
+        // 24-byte legacy body fails its exact-length gate and the dispatch
+        // error ends every observer's session (`driver.rs:828`). No 241 goes
+        // out; the 268's life=0 above remains the death signal. The
         // 11 that removes the avatar is deliberately *not* sent here — a client
-        // that receives both in one pass deletes the avatar before the animation
-        // can draw, so the world holds the corpse and `despawn_corpses` sends the
-        // removal once [`monsters::CORPSE_MS`] has run. The legacy reaches the same
-        // place by holding the dead char until its action loop finds it invalid
-        // (`CharManager.cpp:257-277`).
-        registry.broadcast_near_point(
-            monsters::FIELD_MAP,
-            hit.x,
-            hit.y,
-            GameMsg::ResponseUserorder as u16,
-            OrderData::die_order(i32::from(hit.unique))
-                .encode()
-                .to_vec(),
+        // that receives both in one pass deletes the avatar before the death
+        // could draw, so the world holds the corpse and `despawn_corpses` sends
+        // the removal once [`monsters::CORPSE_MS`] has run. The legacy reaches
+        // the same place by holding the dead char until its action loop finds
+        // it invalid (`CharManager.cpp:257-277`).
+        logln!(
+            "game: char {} died — ORDER_DIE 241 omitted (no modern kind)",
+            hit.unique
         );
     }
 

@@ -1504,15 +1504,23 @@ impl MonsterWorld {
         self.monsters[index].next_swing_ms = now_ms + attack_interval;
 
         // The swing, so a bystander's client plays it (`MakeOrder_ATTACK`,
-        // `order.cpp:314`).
+        // `order.cpp:314`) — on the modern 241 wire (`char + kind 1 +
+        // target u32`); the legacy 24-byte body would fail the client's
+        // exact-length gate (`dispatcher.rs:686`).
+        let Some(swing_echo) =
+            OrderData::attack_order(i32::from(self.monsters[index].unique.u16()), target_unique)
+                .encode_response()
+        else {
+            // Unreachable: attack_order sets ORDER_ATTACK → kind 1.
+            logln!("game: monster attack241 skipped: ORDER_ATTACK did not map");
+            return None;
+        };
         registry.broadcast_near_point(
             FIELD_MAP,
             target.x,
             target.y,
             GameMsg::ResponseUserorder as u16,
-            OrderData::attack_order(i32::from(self.monsters[index].unique.u16()), target_unique)
-                .encode()
-                .to_vec(),
+            swing_echo,
         );
         // Cat's §4.3.2 Ghost Dodge fix, monster→player half: the roll is
         // tested against the target's own AGI (its `dex` column — the client's
@@ -1645,18 +1653,22 @@ impl MonsterWorld {
             return;
         }
         let unique = self.monsters[index].unique;
+        let Some(move_echo) = OrderData::move_order(
+            i32::from(unique.u16()),
+            dest.0.clamp(0, 0x3FF) as i16,
+            dest.1.clamp(0, 0x3FF) as i16,
+        )
+        .encode_response() else {
+            // Unreachable: move_order sets ORDER_MOVE → kind 0.
+            logln!("game: monster move241 skipped: ORDER_MOVE did not map");
+            return;
+        };
         registry.broadcast_near_point(
             FIELD_MAP,
             dest.0,
             dest.1,
             GameMsg::ResponseUserorder as u16,
-            OrderData::move_order(
-                i32::from(unique.u16()),
-                dest.0.clamp(0, 0x3FF) as i16,
-                dest.1.clamp(0, 0x3FF) as i16,
-            )
-            .encode()
-            .to_vec(),
+            move_echo,
         );
         self.monsters[index].walk = Some(Movement::new(
             dest,
@@ -3169,12 +3181,16 @@ mod tests {
             .iter()
             .find(|f| f.cmd == GameMsg::ResponseUserorder as u16)
             .expect("an order was broadcast");
-        let decoded = OrderData::decode(&order.payload).expect("decodes");
-        assert_eq!(decoded.si_order, gz_proto::order::ORDER_ATTACK);
-        assert_eq!(decoded.char_unique, i32::from(hits[0].attacker_unique));
+        // The modern 241 body, byte-exact against the client's exact-length
+        // gate (`dispatcher.rs:686-726`): `char_unique u32 LE` + kind Attack
+        // + `target u32` LE.
+        let mut expected = Vec::new();
+        expected.extend_from_slice(&i32::from(hits[0].attacker_unique).to_le_bytes());
+        expected.push(gz_proto::order::KIND_ATTACK);
+        expected.extend_from_slice(&1000u32.to_le_bytes());
         assert_eq!(
-            decoded.si_para2, 1000,
-            "siPara2 is the target's char unique"
+            order.payload, expected,
+            "char_unique + kind 1 + the target's char unique"
         );
     }
 

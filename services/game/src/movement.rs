@@ -670,9 +670,11 @@ pub(crate) async fn step_movement(
 /// Applies `GAMEMSG_REQUEST_USERORDER` (240). The only order acted on is
 /// `ORDER_MOVE`; every other order type is logged and dropped.
 ///
-/// `siPara1` carries the destination as `x | (y << 16)`: the client packs it that
-/// way (`cltOrder::MakeOrder`, `order.cpp:148`) and the `ORDER_MOVE` handler
-/// unpacks it with `LOWORD`/`HIWORD` (`char-order.cpp:139-140`).
+/// `siPara1` carries the destination as `x | (y << 16)`: the legacy client
+/// packs it that way (`cltOrder::MakeOrder`, `order.cpp:148`) and the modern
+/// client's compact `kind + x u16 + y u16` body is packed into the same word
+/// by [`OrderData::decode`]. The `ORDER_MOVE` handler unpacks it with
+/// `LOWORD`/`HIWORD` (`char-order.cpp:139-140`).
 ///
 /// The reply mirrors the legacy order handler: a 241 order ack built the way
 /// `MakeOrder_MOVE` builds it (`order.cpp:257-262`), then a 200 `CHARUPDATE` of
@@ -770,10 +772,15 @@ pub(crate) async fn handle_userorder(
     // One 241 goes to the mover and the *same* bytes fan to the observers: the
     // legacy's `SendNeighbourMsg(&clMsg, true)` (`char-order.cpp:170`) writes a
     // single frame to the whole 3×3 block, the mover included, so there is no
-    // second self-copy to send here.
-    let order_241_body: Vec<u8> = OrderData::move_order(live.char_unique, x16, y16)
-        .encode()
-        .to_vec();
+    // second self-copy to send here. The bytes are the modern 9-B body
+    // (`char + kind 0 + x + y`) — the legacy 24-byte struct fails the modern
+    // client's exact-length gate and ends its session (`dispatcher.rs:686`).
+    let Some(order_241_body) = OrderData::move_order(live.char_unique, x16, y16).encode_response()
+    else {
+        // Unreachable: move_order sets ORDER_MOVE, which maps to kind 0.
+        logln!("game: move241 skipped: ORDER_MOVE did not map to a modern kind");
+        return Ok(None);
+    };
     send_encoded(
         stream,
         outbound,
@@ -1154,7 +1161,18 @@ pub(crate) async fn handle_sit_down(
     } else {
         OrderData::force_stop_order(live.char_unique)
     };
-    let body = order.encode().to_vec();
+    let Some(body) = order.encode_response() else {
+        // Only the stand leg lands here: ORDER_FORCESTOP has no modern kind
+        // (the client's 241 table is 0/1/2, `dispatcher.rs:704-708`), so the
+        // echo is unsendable — the legacy 24-byte body would fail the
+        // client's exact-length gate and end the session. The sit leg always
+        // maps to kind 2.
+        logln!(
+            "game: stand241 not sent: ORDER_FORCESTOP has no modern kind (char {})",
+            live.char_unique
+        );
+        return Ok(());
+    };
     // Self gets the frame directly — its client only adopts the stance once the
     // 241 lands, since `OperateAutoLeftOrder` just sends the request — then the
     // same bytes fan to the near block, self excluded, exactly as the move 241
