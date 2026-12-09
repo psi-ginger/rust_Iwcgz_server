@@ -1122,13 +1122,95 @@ fn session_info_from(
     })
 }
 
+/// Applies the modern client's 1-byte 240 `ORDER_SITDOWN` — the Insert-key
+/// toggle (`KIND_SITDOWN` alone, live-verified 2026-12-07: `recv opcode 240
+/// (1 bytes)` → kind 2).
+///
+/// The modern body carries **no facing**: [`MODERN_SITDOWN_LEN`] is the kind
+/// tag alone, so `OrderData::decode` zeroes the order and `si_para1` is 0.
+/// That is exactly why this handler must not reuse [`handle_sit_down`]'s
+/// [`SIT_DIRECTIONS`] check — a rule of the 7231 handler
+/// (`Server-Person.cpp:3299-3319`) where the legacy client *does* send an
+/// 8-way facing, and where 0 is deliberately dropped. Here 0 is guaranteed, so
+/// the check would refuse every modern sit. Facing is absent from the modern
+/// wire in both directions anyway: the answer is the 5-byte
+/// `char_unique + kind` prefix ([`RESPONSE_SITDOWN_LEN`], byte-exact against
+/// the client's goldens), which has no direction field to carry one.
+///
+/// `sitting` is the posture the session's client last asked for; the frame is
+/// a toggle and the return value is the posture after the press:
+///
+/// - **stand → sit:** the sit 241 is written to the sitter's own socket and
+///   the same bytes fan to the near block — the exact delivery
+///   [`handle_sit_down`]'s sit leg performs for 7231, so both paths produce
+///   identical bytes.
+/// - **sit → stand:** state flips and **nothing goes on the wire**, because
+///   the stand answer has no sendable modern kind: `ORDER_FORCESTOP` is
+///   outside the client's `0/1/2` table, and a kind its exact-length gate
+///   does not know ends the session (`dispatcher.rs:704-708`,
+///   `driver.rs:828`). A stand 241 requires a coordinated `KIND_STAND` wire
+///   contract on both sides; until the Owner approves one, emitting anything
+///   here would be a guess that disconnects clients.
+///
+/// # Errors
+///
+/// A socket/cipher failure, or a character row that cannot be turned into the
+/// fan's origin.
+pub(crate) async fn handle_modern_sit(
+    stream: &mut TcpStream,
+    outbound: &mut Cipher,
+    registry: &Registry,
+    session_key: SessionKey,
+    live: &LiveFrames<'_>,
+    order: &OrderData,
+    sitting: bool,
+) -> Result<bool, AnyError> {
+    if sitting {
+        logln!(
+            "game: sitdown char {} stand via the 240 toggle; no 241 sent: \
+             ORDER_FORCESTOP has no modern kind (KIND_STAND contract pending)",
+            live.char_unique
+        );
+        return Ok(false);
+    }
+    // The facing argument is `order.si_para1`: 0 for the modern body, a real
+    // 8-way value if a legacy-shaped 240 ever arrives. The modern 241 does not
+    // carry it either way — it rides along only so the order mirrors what the
+    // client sent.
+    let stance = OrderData::sit_order(live.char_unique, order.si_para1);
+    let Some(body) = stance.encode_response() else {
+        // Unreachable: ORDER_SITDOWN maps to KIND_SITDOWN (2).
+        logln!("game: sit241 skipped: ORDER_SITDOWN did not map to a modern kind");
+        return Ok(sitting);
+    };
+    // Self gets the frame directly — the stance is adopted when it lands —
+    // then the same bytes fan to the near block, self excluded, exactly as
+    // `handle_sit_down`'s sit leg does (`char-order.cpp:526`).
+    send_encoded(stream, outbound, GameMsg::ResponseUserorder, &body).await?;
+    let origin = session_info_for(live)?;
+    let fanned = registry.broadcast_near_others(
+        &origin,
+        session_key,
+        GameMsg::ResponseUserorder as u16,
+        body,
+    );
+    logln!(
+        "game: sitdown char {} sit (order {}) fanned 241 to {fanned} observer(s)",
+        live.char_unique,
+        stance.si_order
+    );
+    Ok(true)
+}
+
 /// Applies `GAMEMSG_REQUEST_SITDOWN` (7231) — the sit/stand toggle, T-018
 /// slice 6 B4's sit/stand leg.
 ///
-/// The client sends this opcode, **not** a 240 `ORDER_SITDOWN`
-/// (`MouseOperation.cpp:4132`): the 240/241 order in [`handle_userorder`] is a
-/// different flow. Here the server's answer is the 241 `RESPONSE_USERORDER` that
-/// tells the sitter's own client and every observer which stance to draw.
+/// The *legacy* client sends this opcode, **not** a 240 `ORDER_SITDOWN`
+/// (`MouseOperation.cpp:4132`); the modern client's Insert key instead sends
+/// the 1-byte 240 kind-2 toggle handled by [`handle_modern_sit`]. The 240/241
+/// order in [`handle_userorder`] is a different flow. Here the server's answer
+/// is the 241 `RESPONSE_USERORDER` that tells the sitter's own client and every
+/// observer which stance to draw.
 ///
 /// `bSitDown` picks `ORDER_SITDOWN` (the 8-way facing rides in `siPara1`) or
 /// `ORDER_FORCESTOP` (`Server-Person.cpp:3297-3324`). A sit whose facing is not
@@ -1809,6 +1891,135 @@ mod tests {
                 .is_err()
         );
         assert!(characters.map_writes.lock().unwrap().is_empty());
+    }
+
+    /// The modern Insert toggle, live-verified 2026-12-07: the 1-byte 240
+    /// (`[KIND_SITDOWN]`) gets the 5-byte sit 241 to the sitter's own socket
+    /// and to the near block — and a second press stands the session over
+    /// silently, because no stand kind exists on the wire yet.
+    #[tokio::test]
+    async fn a_modern_sit_toggle_fans_the_five_byte_241_then_stands_silent() {
+        use tokio::io::AsyncReadExt;
+
+        let (mut stream, mut peer) = socket_pair().await;
+        let mut outbound = Cipher::new();
+        let items = lazy_items();
+        let row = row_on_map0(288, 354);
+        let live = LiveFrames {
+            items: &items,
+            account_id: 0,
+            account_name: String::new(),
+            character: Some(row.clone()),
+            char_unique: 1473,
+            friend_list: Vec::new(),
+            quest: gz_proto::quest::PersonQuest::new(),
+        };
+        let registry = Registry::new();
+        let key = Registry::next_key();
+        let (own_tx, mut own_rx) = tokio::sync::mpsc::channel(crate::registry::OUTBOUND_CAP);
+        registry.register(
+            key,
+            own_tx,
+            std::sync::Arc::new(tokio::sync::Notify::new()),
+            session_info_from(&Some(row.clone()), 1473)
+                .expect("the sitter's id is in the player band"),
+        );
+        let observer_key = Registry::next_key();
+        let (observer_tx, mut observer_rx) =
+            tokio::sync::mpsc::channel(crate::registry::OUTBOUND_CAP);
+        registry.register(
+            observer_key,
+            observer_tx,
+            std::sync::Arc::new(tokio::sync::Notify::new()),
+            session_info_from(&Some(row), 1474).expect("the observer's id is in the player band"),
+        );
+
+        // The frame the live client sent: the kind tag and nothing else.
+        let order =
+            OrderData::decode(&[gz_proto::order::KIND_SITDOWN]).expect("the 1-byte sit decodes");
+        assert_eq!(order.si_order, ORDER_SITDOWN);
+        assert_eq!(order.si_para1, 0, "the modern body carries no facing");
+
+        // Press 1: standing -> sitting. The posture comes back true and the
+        // sit 241 reaches both the sitter's socket and the observer's channel.
+        let sitting = handle_modern_sit(
+            &mut stream,
+            &mut outbound,
+            &registry,
+            key,
+            &live,
+            &order,
+            false,
+        )
+        .await
+        .expect("the sit goes out");
+        assert!(sitting, "the first press sits the session down");
+
+        let mut head = [0u8; 2];
+        peer.read_exact(&mut head).await.expect("the size field");
+        let size = usize::from(u16::from_le_bytes(head));
+        assert_eq!(size, 10, "5-byte header + the 5-byte sit body");
+        let mut wire = vec![0u8; size];
+        wire[..2].copy_from_slice(&head);
+        peer.read_exact(&mut wire[2..]).await.expect("the body");
+        // A fresh cipher starts on the same keys the writer's fresh cipher
+        // did, so the first frame round-trips (the greeting test's pattern).
+        let mut reader_cipher = Cipher::new();
+        let mut plain = vec![0u8; size];
+        assert!(
+            reader_cipher
+                .decode(&wire, &mut plain)
+                .expect("the sit 241 decodes")
+        );
+        assert_eq!(
+            u16::from_le_bytes([plain[3], plain[4]]),
+            GameMsg::ResponseUserorder as u16,
+            "opcode 241"
+        );
+        assert_eq!(
+            &plain[5..9],
+            &1473i32.to_le_bytes(),
+            "the sitter's char_unique"
+        );
+        assert_eq!(plain[9], gz_proto::order::KIND_SITDOWN, "kind 2 sits");
+
+        let fanned = observer_rx.recv().await.expect("the observer's fan");
+        assert_eq!(fanned.cmd, GameMsg::ResponseUserorder as u16);
+        let mut expected = 1473i32.to_le_bytes().to_vec();
+        expected.push(gz_proto::order::KIND_SITDOWN);
+        assert_eq!(
+            fanned.payload, expected,
+            "the same 5 bytes the self-copy had"
+        );
+        assert!(
+            own_rx.try_recv().is_err(),
+            "the sitter is excluded from its own fan"
+        );
+
+        // Press 2: sitting -> standing. The posture flips and no stand frame
+        // exists to send — a guessed kind would trip the client's exact-length
+        // gate and end its session.
+        let standing = handle_modern_sit(
+            &mut stream,
+            &mut outbound,
+            &registry,
+            key,
+            &live,
+            &order,
+            sitting,
+        )
+        .await
+        .expect("the stand is state-only");
+        assert!(!standing, "the second press stands the session up");
+        assert!(
+            observer_rx.try_recv().is_err(),
+            "there is no stand 241 to fan"
+        );
+        let mut probe = [0u8; 1];
+        assert!(
+            peer.try_read(&mut probe).is_err(),
+            "no stand bytes reach the socket"
+        );
     }
 
     /// A connected socket pair: `step_movement` writes its 200s into one end

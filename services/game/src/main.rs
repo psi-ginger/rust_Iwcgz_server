@@ -58,7 +58,7 @@ use gz_proto::game::{
 };
 use gz_proto::map_geometry::cell_of;
 use gz_proto::opcodes_game::GameMsg;
-use gz_proto::order::{ORDER_ATTACK, ORDER_MOVE, OrderData};
+use gz_proto::order::{ORDER_ATTACK, ORDER_MOVE, ORDER_SITDOWN, OrderData};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::Notify;
@@ -132,9 +132,9 @@ pub(crate) use quest::{
 // the frame builders through `super::*`, hence the allow.
 #[allow(unused_imports)]
 pub(crate) use movement::{
-    Movement, char_update_body, fan_char_update, handle_leave_request, handle_revive,
-    handle_sit_down, handle_userorder, logout_departed, next_move_deadline, send_char_update,
-    step_movement,
+    Movement, char_update_body, fan_char_update, handle_leave_request, handle_modern_sit,
+    handle_revive, handle_sit_down, handle_userorder, logout_departed, next_move_deadline,
+    send_char_update, step_movement,
 };
 
 // The stats family lives in `stats.rs`. The dispatcher calls the 230 and 250
@@ -727,6 +727,11 @@ async fn handle_client(
     // second and every swing came back `OutOfRange`). Cleared the moment the
     // swing lands, the target drops, or the player walks off.
     let mut approach: Option<u16> = None;
+    // The posture this connection's client asked for: the modern Insert key
+    // sends the same 1-byte 240 (`KIND_SITDOWN`) for both directions, so the
+    // server owns the toggle and remembers which way it is pointing. Starts
+    // standing; a relog starts standing too, which is what the client draws.
+    let mut sitting = false;
     // Which frames get built from PostgreSQL on the way out.
     let mut live = LiveFrames {
         items: &items,
@@ -1683,6 +1688,27 @@ async fn handle_client(
                         attack = Some((target_unique, Instant::now()));
                         continue;
                     }
+                    // The modern client's Insert key: a 1-byte 240 whose only
+                    // content is `KIND_SITDOWN` (live-verified 2026-12-07,
+                    // `recv opcode 240 (1 bytes)`). Answered here like the
+                    // swing above rather than through `handle_userorder`,
+                    // which stays walk-only; the session's posture is the
+                    // toggle, so the same frame sits and stands.
+                    if order.si_order == ORDER_SITDOWN {
+                        attack = None;
+                        approach = None;
+                        sitting = handle_modern_sit(
+                            &mut stream,
+                            &mut outbound,
+                            &registry,
+                            session_key,
+                            &live,
+                            &order,
+                            sitting,
+                        )
+                        .await?;
+                        continue;
+                    }
                     // Every other order takes over from the fight. In this port
                     // `handle_userorder` accepts `ORDER_MOVE` alone, so a walk
                     // is also the only thing that cancels it — which mirrors the
@@ -1786,8 +1812,11 @@ async fn handle_client(
                 }
                 c if c == GameMsg::RequestSitdown as u16 => {
                     // 7231: the sit/stand toggle (T-018 slice 6 B4, sit/stand
-                    // leg). The client sends this, not a 240 ORDER_SITDOWN; the
-                    // 241 that observers see is this handler's output.
+                    // leg). The *legacy* client sends this, not a 240
+                    // ORDER_SITDOWN (`MouseOperation.cpp:4132`); the modern
+                    // client's Insert key takes the 240 kind-2 toggle in the
+                    // arm above. The 241 that observers see is this handler's
+                    // output.
                     handle_sit_down(
                         &mut stream,
                         &mut outbound,
